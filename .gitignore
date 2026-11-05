@@ -1,0 +1,29 @@
+
+# compiled object files
+*.o
+*.obj
+
+# executables and build output
+bin/
+obj/
+
+# generated database files
+*.dat
+*.db
+
+# debugging files
+*.out
+*.log
+core
+core.*
+
+# editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS-generated files
+.DS_Store
+Thumbs.db

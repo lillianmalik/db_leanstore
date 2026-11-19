@@ -96,6 +96,53 @@ bool PageStore::writePage(PageId id, const void *buff) {
     }
 }
 
+bool PageStore::initialize_next_page() {
+    file.clear();
+    file.seekg(0, ios::end);
+
+    if (!file) {
+        return false;
+    }
+
+    streamoff file_size = file.tellg();
+
+    if (file_size < 0) {
+        return false;
+    }
+
+    PageId used_pages = file_size / PAGE_SIZE;
+
+    if (file_size % PAGE_SIZE != 0) {
+        used_pages++;   // round up if part way through
+    }
+
+    // page 0 reserved for metadata about the tree
+    next_page_id = (used_pages < 1) ? 1 : used_pages;
+
+    return true;
+}
+
+bool PageStore::allocatePage(PageId &id) {
+    if (!initialize_next_page()) {
+        return false;
+    }
+
+    if (next_page_id == numeric_limits<PageId>::max()) {
+        return false;   // avoid overflowing the page id
+    }
+
+    Page newPage{}; // init with 0's
+
+    if (!writePage(next_page_id, newPage.data.data())) {
+        return false;   // write immediately to reserve page
+    }
+
+    id = next_page_id;
+    next_page_id++;
+
+    return true;
+}
+
 void PageStore::close() {
     if (file.is_open()) {
         file.close();

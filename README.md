@@ -9,7 +9,7 @@ A simplified C++ implementation inspired by [LeanStore](https://db.in.tum.de/~le
 ## Full Project Structure
 
 ```text
-LeanStore/
+db_leanstore/
 ├── bin/
 ├── data/
 ├── docs/
@@ -25,12 +25,9 @@ LeanStore/
 │   ├── benchmark/
 │   │   ├── metrics.cpp
 │   │   └── workload.cpp
-│   ├── buffer/
-│   │   ├── evict_policy.cpp
-│   │   ├── page_ref.cpp
-│   │   └── pool.cpp
 │   ├── btree.cpp
 │   ├── main.cpp
+│   ├── pool.cpp
 │   └── store.cpp
 ├── tests/
 │   ├── test_btree.cpp
@@ -39,7 +36,6 @@ LeanStore/
 │   ├── test_pages.cpp
 │   └── test_swizzle.cpp
 ├── .gitignore
-├── database.dat
 ├── Makefile
 └── README.md
 ```

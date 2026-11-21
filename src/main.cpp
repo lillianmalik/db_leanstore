@@ -18,18 +18,28 @@ int test_dynamic_tree_size();
 int test_root_splits();
 int test_non_root_splits();
 int test_inode_splits();
+int test_btree_persistence();
+int test_swizzling();
 
 int main() {    // ==============================
 
     int code = 0;
+
+    // tests for pages:
     // code = test_pageStore();
     // code = test_bufferPool();
     // code = test_LRU();
+
+    // tests for btree:
     // code = test_btree();
     // code = test_dynamic_tree_size();
     code = test_root_splits();
     code = test_non_root_splits();
     code = test_inode_splits();
+    code = test_btree_persistence();
+
+    // tests for ptr swizzling:
+    code = test_swizzling();
 
     return code;
 }  // ===========================================
@@ -310,7 +320,7 @@ int test_btree() {
 
 
 int test_dynamic_tree_size() {
-    PageStore storage("database.dat");
+    PageStore storage("tree_resize_test.dat");
     // Create a buffer pool with only TWO frames.
     BufferPool pool(storage, 2);
 
@@ -355,18 +365,9 @@ int test_dynamic_tree_size() {
 int test_root_splits() {
     cout << "\nTesting B+ tree leaf splitting..." << endl;
 
-    PageStore storage("database.dat");
+    PageStore storage("root_split_test.dat");
     // Create a buffer pool with only TWO frames.
     BufferPool pool(storage, 2);
-
-    // Load pages 0 and 1.
-    Page* page0 = pool.fetchPage(0);
-    Page* page1 = pool.fetchPage(1);
-
-    if (page0 == nullptr || page1 == nullptr) {
-        cout << "Failed to fetch initial pages :(" << endl;
-        return 1;
-    }
 
     BPlusTree split_tree(pool, 4);
 
@@ -412,18 +413,9 @@ int test_root_splits() {
 
 int test_non_root_splits() {
 
-    PageStore storage("database.dat");
+    PageStore storage("nonroot_split_test.dat");
     // Create a buffer pool with only TWO frames.
     BufferPool pool(storage, 2);
-
-    // Load pages 0 and 1.
-    Page* page0 = pool.fetchPage(0);
-    Page* page1 = pool.fetchPage(1);
-
-    if (page0 == nullptr || page1 == nullptr) {
-        cout << "Failed to fetch initial pages :(" << endl;
-        return 1;
-    }
 
     BPlusTree split_tree(pool, 4);
 
@@ -526,4 +518,170 @@ int test_inode_splits() {
 
     cout << "Internal node splitting tests successful!! :D\n";
     return 0;
+}
+
+int test_btree_persistence() {
+    cout << "\nTesting B+ tree persistence...\n";
+
+    const string filename = "persistence_test.dat";
+    const size_t total_keys = 40;
+
+    // First: create a tree and populate it
+    {
+        PageStore storage(filename);
+        BufferPool pool(storage, 10);
+
+        BPlusTree tree(pool, 4);
+
+        if (!tree.initialize()) {
+            cout << "Initial tree creation failed!\n";
+            return 1;
+        }
+
+        for (uint64_t key = 1; key <= total_keys; key++) {
+            if (!tree.insert(key, key * 100)) {
+                cout << "Insertion failed for key: " << key << "\n";
+                return 1;
+            }
+        }
+
+        cout << "Inserted " << total_keys << " keys successfully!\n";
+
+        if (!pool.flushAll()) {
+            cout << "Initial buffer pool flush failed!\n";
+            return 1;
+        }
+
+        cout << "Tree flushed to disk successfully!\n";
+    }
+
+    // Second: reopen the same database file
+    {
+        PageStore storage(filename);
+        BufferPool pool(storage, 10);
+
+        BPlusTree tree(pool, 4);
+
+        if (!tree.initialize()) {
+            cout << "Tree reopening failed!\n";
+            return 1;
+        }
+
+        cout << "Tree reopened successfully!\n";
+
+        // Verify every key and value
+        for (uint64_t key = 1; key <= total_keys; key++) {
+            uint64_t value = 0;
+
+            if (!tree.search(key, value)) {
+                cout << "Search failed for key: " << key << "\n";
+                return 1;
+            }
+
+            if (value != key * 100) {
+                cout << "Incorrect value for key: " << key << "\n";
+                return 1;
+            }
+        }
+
+        cout << "All 40 keys recovered with correct values!\n";
+
+        uint64_t value = 0;
+
+        if (tree.search(100, value)) {
+            cout << "Nonexistent key test failed!\n";
+            return 1;
+        }
+
+        cout << "Nonexistent key test successful!\n";
+
+        if (!pool.flushAll()) {
+            cout << "Final buffer pool flush failed!\n";
+            return 1;
+        }
+    }
+
+    cout << "B+ tree persistence tests successful!! :D\n";
+    return 0;
+}
+
+int test_swizzling() {
+    cout << "\nTesting pointer swizzling...\n";
+
+    PageStore storage("swizzling_test.dat");
+
+    // Create three pages for the test.
+    Page parent_page, child_page, extra_page;
+
+    parent_page.data.fill('P');
+    child_page.data.fill('C');
+    extra_page.data.fill('E');
+
+    if (!storage.writePage(1, parent_page.data.data()) ||
+        !storage.writePage(2, child_page.data.data()) ||
+        !storage.writePage(3, extra_page.data.data())) {
+
+        cerr << "Failed to initialize test pages!\n";
+        return 1;
+    }
+
+    // Use two frames so we can test eviction.
+    BufferPool pool(storage, 2);
+
+    // Load the parent page.
+    Page* parent = pool.fetchPage(1);
+
+    if (parent == nullptr) {
+        cerr << "Failed to fetch parent page!\n";
+        return 1;
+    }
+
+    cout << "Parent page loaded successfully!\n";
+
+    // Fetch the child through the pointer-swizzling method.
+    Page* child = pool.fetchChildPage(1, 0, 2);
+
+    if (child == nullptr) {
+        cerr << "Failed to fetch child page!\n";
+        return 1;
+    }
+
+    if (!pool.hasSwizzledChild(1, 0)) {
+        cerr << "Child pointer was not cached!\n";
+        return 1;
+    }
+
+    cout << "Child pointer cached successfully!\n";
+
+    // Fetch the same child again.
+    Page* child_again = pool.fetchChildPage(1, 0, 2);
+
+    if (child_again != child) {
+        cerr << "Cached child pointer was not reused!\n";
+        return 1;
+    }
+
+    cout << "Cached child pointer reused successfully!\n";
+
+    // Make the parent more recently used than the child.
+    pool.fetchPage(1);
+
+    // Fetching another page should evict the child.
+    Page* extra = pool.fetchPage(3);
+
+    if (extra == nullptr) {
+        cerr << "Failed to fetch extra page!\n";
+        return 1;
+    }
+
+    // The cached pointer should have been invalidated.
+    if (pool.hasSwizzledChild(1, 0)) {
+        cerr << "Cached child pointer was not invalidated!\n";
+        return 1;
+    }
+
+    cout << "Cached pointer invalidated after eviction!\n";
+
+    cout << "Pointer swizzling tests successful!! :D\n";
+    return 0;    
 }

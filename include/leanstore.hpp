@@ -14,6 +14,7 @@
 #include <vector>
 #include <unordered_map>
 #include <type_traits>
+#include <iostream>
 using namespace std;
 
 // ===================================================== BASIC DATA TYPES
@@ -32,6 +33,9 @@ struct BufferFrame {
     bool occupied = false;  // frame in use?
     bool dirty = false;     // page modified?
     uint64_t timestamp = 0; // last accessed (for LRU)
+
+    // cached ptrs to child pages (swizzled)
+    unordered_map<size_t, Page*> swizzled_kids;
 };
 
 // ===================================================== STORAGE
@@ -79,9 +83,15 @@ class BufferPool {
         
         Page *fetchPage(PageId id);
         void markDirty(PageId id);
+        bool hasSwizzledChild(PageId parent_id, size_t child_idx);
         bool flushAll();    // for destructor
         bool allocatePage(PageId &id);
 
+        // fetch a child page using a cached ptr
+        Page *fetchChildPage(PageId parent_id, size_t child_idx, PageId child_id);
+
+        // after a page's contents change, clear cached ptrs
+        void clearSwizzledKids(PageId parent_id);
     private:
         PageStore &storage; // disk
         vector<BufferFrame> frames;

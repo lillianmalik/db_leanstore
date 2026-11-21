@@ -62,6 +62,21 @@ Page *BufferPool::fetchPage(PageId id) {
             return nullptr;
         }
 
+        Page *victim_page = &frames[frameId].page;
+
+        for (BufferFrame &frame : frames) {
+            auto it = frame.swizzled_kids.begin();
+
+            while (it != frame.swizzled_kids.end()) {
+                
+                if (it->second == victim_page) {
+                    it = frame.swizzled_kids.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+
         // remove old page
         page_table.erase(frames[frameId].pg_id);
     }
@@ -73,6 +88,10 @@ Page *BufferPool::fetchPage(PageId id) {
 
     // fill the frame
     BufferFrame &frame = frames[frameId];
+
+    // first clear any cached ptrs
+    // could have previously belonged to another parent
+    frame.swizzled_kids.clear();
 
     frame.page = loadedPage;
     frame.pg_id = id;
@@ -135,4 +154,70 @@ void BufferPool::markDirty(PageId id) {
 
 bool BufferPool::allocatePage(PageId &id) {
     return storage.allocatePage(id);
+}
+
+Page *BufferPool::fetchChildPage(PageId parent_id, size_t child_idx, PageId child_id) {
+    auto parent_it = page_table.find(parent_id);    // is it in memory?
+
+    if (parent_it != page_table.end()) {
+        BufferFrame &parent = frames[parent_it->second];
+
+        auto child_it = parent.swizzled_kids.find(child_idx);
+
+        if (child_it != parent.swizzled_kids.end()) {
+            Page *cached_page = child_it->second;
+
+            // confirm ptr still belongs to frame
+            for (BufferFrame &frame : frames) {
+                if (frame.occupied && &frame.page == cached_page) {
+                    parent.timestamp = ++access_counter;
+                    frame.timestamp = ++access_counter;
+                    return cached_page;
+                }
+            }
+
+            // ptr was not valid, remove it
+            parent.swizzled_kids.erase(child_it);
+        }
+    }
+
+    // no cached ptr -> fetch child normally
+
+    Page *child_page = fetchPage(child_id);
+
+    if (child_page == nullptr) {
+        return nullptr;
+    }
+
+    parent_it = page_table.find(parent_id);
+
+    if (parent_it != page_table.end()) {
+        BufferFrame &parent = frames[parent_it->second];
+        parent.swizzled_kids[child_idx] = child_page;
+    }
+
+    return child_page;
+}
+
+// clear all cached child ptrs to parent page
+void BufferPool::clearSwizzledKids(PageId parent_id) {
+    auto it = page_table.find(parent_id);
+
+    if (it == page_table.end()) {
+        return;
+    }
+
+    frames[it->second].swizzled_kids.clear();
+}
+
+bool BufferPool::hasSwizzledChild(PageId parent_id, size_t child_idx) {
+    auto it = page_table.find(parent_id);
+
+    if (it == page_table.end()) {
+        return false;
+    }
+
+    BufferFrame &parent = frames[it->second];
+
+    return (parent.swizzled_kids.find(child_idx) != parent.swizzled_kids.end());
 }

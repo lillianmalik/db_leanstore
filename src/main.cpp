@@ -6,6 +6,7 @@
 
 #include "leanstore.hpp"
 #include <iostream>
+#include <cassert>
 #include <cstring>      // memcmp
 using namespace std;
 
@@ -20,19 +21,20 @@ int test_non_root_splits();
 int test_inode_splits();
 int test_btree_persistence();
 int test_swizzling();
+void testTaggedPageRef();
 
 int main() {    // ==============================
 
     int code = 0;
 
     // tests for pages:
-    // code = test_pageStore();
-    // code = test_bufferPool();
-    // code = test_LRU();
+    code = test_pageStore();
+    code = test_bufferPool();
+    code = test_LRU();
 
     // tests for btree:
-    // code = test_btree();
-    // code = test_dynamic_tree_size();
+    code = test_btree();
+    code = test_dynamic_tree_size();
     code = test_root_splits();
     code = test_non_root_splits();
     code = test_inode_splits();
@@ -40,6 +42,8 @@ int main() {    // ==============================
 
     // tests for ptr swizzling:
     code = test_swizzling();
+
+    testTaggedPageRef();
 
     return code;
 }  // ===========================================
@@ -223,19 +227,9 @@ int test_pageStore() {
 
 int test_btree() {
 
-    PageStore storage("database.dat");
+    PageStore storage("btree_test.dat");
     // Create a buffer pool with only TWO frames.
     BufferPool pool(storage, 2);
-
-    // Load pages 0 and 1.
-    Page* page0 = pool.fetchPage(0);
-    Page* page1 = pool.fetchPage(1);
-
-    if (page0 == nullptr || page1 == nullptr) {
-        cout << "Failed to fetch initial pages!" << endl;
-        return 1;
-    }
-
     BPlusTree tree(pool);
 
     if(!tree.initialize()) {
@@ -321,17 +315,7 @@ int test_btree() {
 
 int test_dynamic_tree_size() {
     PageStore storage("tree_resize_test.dat");
-    // Create a buffer pool with only TWO frames.
     BufferPool pool(storage, 2);
-
-    // Load pages 0 and 1.
-    Page* page0 = pool.fetchPage(0);
-    Page* page1 = pool.fetchPage(1);
-
-    if (page0 == nullptr || page1 == nullptr) {
-        cout << "Failed to fetch initial pages :(" << endl;
-        return 1;
-    }
 
     // Create a separate tree with a capacity of 4.
     BPlusTree small_tree(pool, 4);
@@ -613,7 +597,17 @@ int test_swizzling() {
     // Create three pages for the test.
     Page parent_page, child_page, extra_page;
 
-    parent_page.data.fill('P');
+    BTreeNode parent_node{};
+    parent_node.is_leaf = false;
+    parent_node.key_count = 0;
+    parent_node.kids[0] = TaggedPageRef::fromPageId(2);
+
+    std::memcpy(
+        parent_page.data.data(),
+        &parent_node,
+        sizeof(BTreeNode)
+    );
+
     child_page.data.fill('C');
     extra_page.data.fill('E');
 
@@ -639,7 +633,7 @@ int test_swizzling() {
     cout << "Parent page loaded successfully!\n";
 
     // Fetch the child through the pointer-swizzling method.
-    Page* child = pool.fetchChildPage(1, 0, 2);
+    Page* child = pool.fetchChildPage(1, 0);
 
     if (child == nullptr) {
         cerr << "Failed to fetch child page!\n";
@@ -654,7 +648,7 @@ int test_swizzling() {
     cout << "Child pointer cached successfully!\n";
 
     // Fetch the same child again.
-    Page* child_again = pool.fetchChildPage(1, 0, 2);
+    Page* child_again = pool.fetchChildPage(1, 0);
 
     if (child_again != child) {
         cerr << "Cached child pointer was not reused!\n";
@@ -684,4 +678,28 @@ int test_swizzling() {
 
     cout << "Pointer swizzling tests successful!! :D\n";
     return 0;    
+}
+
+void testTaggedPageRef() {
+    // test PageId encoding
+    PageId id = 42;
+    TaggedPageRef page_id_ref = TaggedPageRef::fromPageId(id);
+
+    assert(!page_id_ref.isSwizzled());
+    assert(page_id_ref.toPageId() == id);
+
+    // test resident pointer encoding
+    Page page;
+    TaggedPageRef pointer_ref = TaggedPageRef::fromPage(&page);
+
+    assert(pointer_ref.isSwizzled());
+    assert(pointer_ref.toPage() == &page);
+
+    // test null representation
+    TaggedPageRef null_ref;
+
+    assert(null_ref.isNull());
+    assert(!null_ref.isSwizzled());
+
+    cout << "TaggedPageRef tests passed!" << endl;
 }

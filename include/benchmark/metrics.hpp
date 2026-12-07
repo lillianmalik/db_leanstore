@@ -13,7 +13,6 @@
 struct BenchmarkMetrics {
     string workload_name;
     string lookup_mode;
-    uint64_t total_lookups = 0;
     double elapsed_seconds = 0.0;
     double avg_latency_us = 0.0;    // micro seconds
     double throughput = 0.0;
@@ -21,6 +20,10 @@ struct BenchmarkMetrics {
     BufferPoolStats buffer_stats;
     double buffer_hit_rate = 0.0;
     double swizzle_hit_rate = 0.0;
+
+    uint64_t total_operations = 0;  // for 80/20 distr tests
+    uint64_t total_writes = 0;
+    uint64_t total_lookups = 0;     // aka reads
 };
 
 struct BenchmarkSummary {

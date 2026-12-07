@@ -16,15 +16,20 @@
 using namespace std;
 
 void calculateMetrics(BenchmarkMetrics &metrics) {
-    // lookup latency
-    if (metrics.total_lookups > 0) {
-        metrics.avg_latency_us = (metrics.elapsed_seconds * 1000000.0) / metrics.total_lookups;
+    uint64_t operations = metrics.total_operations;
+
+    if (operations == 0) {
+        operations = metrics.total_lookups;
     }
 
-    // throughput
-    if (metrics.elapsed_seconds > 0.0) {
-        metrics.throughput = metrics.total_lookups / metrics.elapsed_seconds;
+    if (operations > 0) {
+        metrics.avg_latency_us = (metrics.elapsed_seconds * 1000000.0) / operations;
     }
+
+    if (metrics.elapsed_seconds > 0.0) {
+        metrics.throughput = static_cast<double>(operations) / metrics.elapsed_seconds;
+    }
+
 
     // buff pool hit rate
     // note: swizzle hits also count as buff pool hits
@@ -53,10 +58,12 @@ void printMetrics(const BenchmarkMetrics &metrics) {
 
     cout << "\n--- Performance ---\n";
     cout << fixed << setprecision(2);
-    cout << "Total lookups:     " << metrics.total_lookups << '\n';
+    cout << "Total operations:  " << metrics.total_operations << '\n';
+    cout << "Reads:             " << metrics.total_lookups << '\n';
+    cout << "Writes:            " << metrics.total_writes << '\n';
     cout << "Elapsed time:      " << metrics.elapsed_seconds << " seconds\n";
-    cout << "Average latency:   " << metrics.avg_latency_us << " us\n";
-    cout << "Throughput:        " << metrics.throughput << " lookups/sec\n";
+    cout << "Average latency:   " << metrics.avg_latency_us << " us/operation\n";
+    cout << "Throughput:        " << metrics.throughput << " operations/sec\n";
 
     cout << "\n--- Buffer Pool ---\n";
     cout << "Page table hits:   " << metrics.buffer_stats.page_table_hits << '\n';
@@ -99,12 +106,28 @@ bool writeMetricsCSV(const BenchmarkMetrics &metrics, const string &filename) {
 
     // if new or empty write column names
     if (write_header) {
-        csv_file << "workload,lookup_mode,total_lookups,elapsed_seconds,avg_latency_us,throughput,page_table_hits,page_table_misses,buffer_hit_rate,disk_reads,disk_writes,evictions,swizzle_hits,swizzle_misses,swizzle_hit_rate\n";
+        csv_file << "workload,lookup_mode,total_operations,total_lookups,total_writes,elapsed_seconds,avg_latency_us,throughput,page_table_hits,page_table_misses,buffer_hit_rate,disk_reads,disk_writes,evictions,swizzle_hits,swizzle_misses,swizzle_hit_rate\n";
     }
     
     // write results
     csv_file << fixed << setprecision(6);
-    csv_file << metrics.workload_name << ',' << metrics.lookup_mode << ',' << metrics.total_lookups << ',' << metrics.elapsed_seconds << ',' << metrics.avg_latency_us << ',' << metrics.throughput << ',' << metrics.buffer_stats.page_table_hits << ',' << metrics.buffer_stats.page_table_misses << ',' << metrics.buffer_hit_rate << ',' << metrics.buffer_stats.disk_reads << ',' << metrics.buffer_stats.disk_writes << ',' << metrics.buffer_stats.evictions << ',' << metrics.buffer_stats.swizzle_hits << ',' << metrics.buffer_stats.swizzle_misses << ',' << metrics.swizzle_hit_rate << '\n';
+    csv_file << metrics.workload_name << ','
+         << metrics.lookup_mode << ','
+         << metrics.total_operations << ','
+         << metrics.total_lookups << ','
+         << metrics.total_writes << ','
+         << metrics.elapsed_seconds << ','
+         << metrics.avg_latency_us << ','
+         << metrics.throughput << ','
+         << metrics.buffer_stats.page_table_hits << ','
+         << metrics.buffer_stats.page_table_misses << ','
+         << metrics.buffer_hit_rate << ','
+         << metrics.buffer_stats.disk_reads << ','
+         << metrics.buffer_stats.disk_writes << ','
+         << metrics.buffer_stats.evictions << ','
+         << metrics.buffer_stats.swizzle_hits << ','
+         << metrics.buffer_stats.swizzle_misses << ','
+         << metrics.swizzle_hit_rate << '\n';
 
     if (!csv_file.good()) {
         cout << "[!] Error: failed while writing to csv file " << filename << endl;
@@ -189,8 +212,8 @@ void printSummary(const BenchmarkSummary &summary) {
     cout << "\n--- Average Performance ---\n";
     cout << "Avg latency:       " << summary.avg_latency_us << " us\n";
     cout << "Latency stddev:    " << summary.latency_stddev_us << " us\n";
-    cout << "Avg throughput:    " << summary.avg_throughput << " lookups/sec\n";
-    cout << "Throughput stddev: " << summary.throughput_stddev << " lookups/sec\n";
+    cout << "Avg throughput:    " << summary.avg_throughput << " operations/sec\n";
+    cout << "Throughput stddev: " << summary.throughput_stddev << " operations/sec\n";
 
     cout << "\n--- Average Buffer Pool Statistics ---\n";
     cout << "Buffer hit rate:   " << summary.avg_buffer_hit_rate << "%\n";

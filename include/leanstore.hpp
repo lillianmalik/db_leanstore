@@ -165,6 +165,10 @@ class BufferPool {
         Page *fetchPage(PageId id);
         void markDirty(PageId id);
 
+        // resolve a child using the resident parent page directly
+        // output PageId is the child's persistent identity, even on a swizzle hit
+        Page *fetchChildPage(Page *parent_page, size_t child_idx, PageId &child_id);
+        // for callers that only have a parent PageId
         Page *fetchChildPage(PageId parent_id, size_t child_idx);
         bool getPageId(const Page *page, PageId &id) const;
 

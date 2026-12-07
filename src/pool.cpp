@@ -8,15 +8,28 @@
 // deals with availability of memory frames & loading in pages
 
 #include "leanstore.hpp"
+#include <cstring>
 using namespace std;
 
-// constructor
+// the buffer-pool tests also exercise raw pages
+// check the btree node's leading fields as bytes before interpreting
+// this avoids reading an invalid bool
+static bool looksLikeBTreeNode(const Page &page) {
+
+    unsigned char is_leaf_byte = 0xff;
+    uint16_t key_count = numeric_limits<uint16_t>::max();
+
+    memcpy(&is_leaf_byte, page.data.data() + offsetof(BTreeNode, is_leaf), sizeof(is_leaf_byte));
+    memcpy(&key_count, page.data.data() + offsetof(BTreeNode, key_count), sizeof(key_count));
+
+    return is_leaf_byte <= 1 && key_count <= MAX_KEYS;
+}
+
 BufferPool::BufferPool(PageStore &storage, size_t capacity) : storage(storage), frames(capacity) {
     // init with requested number of frames
     // (empty)
 }
 
-// destructor
 BufferPool::~BufferPool() {
     flushAll();
 }
@@ -125,7 +138,7 @@ bool BufferPool::getPageId(const Page *page, PageId &id) const {
     }
 
     const BufferFrame& frame = frames[frame_idx];
-    // Verify that the mapping still points to the correct resident frame.
+    // verify that the mapping still points to the correct frame
     if (!frame.occupied || &frame.page != page) {
         return false;
     }
@@ -140,12 +153,12 @@ bool BufferPool::unswizzleFrameRefs(BufferFrame &frame) {
     }
 
     auto* node = reinterpret_cast<BTreeNode*>(frame.page.data.data());
-    if (node->is_leaf) {
+    if (!looksLikeBTreeNode(frame.page)) {
         return true;
     }
 
-    if (node->key_count > MAX_KEYS) {
-        return false;
+    if (node->is_leaf) {
+        return true;
     }
 
     for (size_t i = 0; i <= node->key_count; i++) {
@@ -170,8 +183,12 @@ void BufferPool::unswizzleRefsTo(Page *victim_page, PageId victim_id) {
             continue;
         }
 
+        if (!looksLikeBTreeNode(frame.page)) {
+            continue;
+        }
+
         auto* node = reinterpret_cast<BTreeNode*>(frame.page.data.data());
-        if (node->is_leaf || node->key_count > MAX_KEYS) {
+        if (node->is_leaf) {
             continue;
         }
 
@@ -215,7 +232,7 @@ bool BufferPool::flushFrame(size_t frameId) {
     }
 
     stats.disk_writes++;
-    frame.dirty = false;    // is now synch'd with disk
+    frame.dirty = false;    // is now sync'd with disk
     return true;
 }
 
@@ -236,12 +253,31 @@ bool BufferPool::allocatePage(PageId &id) {
     return storage.allocatePage(id);
 }
 
-Page *BufferPool::fetchChildPage(PageId parent_id, size_t child_idx) {
+Page *BufferPool::fetchChildPage(Page *parent_page, size_t child_idx, PageId &child_id) {
+    child_id = 0;
     // make sure parent is a resident
-    Page *parent_page = fetchPage(parent_id);
     if (parent_page == nullptr) {
         return nullptr;
     }
+
+    // validate ptr without resolving the parent through the page table
+    auto parent_frame_it = resident_frames.find(parent_page);
+    if (parent_frame_it == resident_frames.end()) {
+        return nullptr;
+    }
+
+    size_t parent_frame_id = parent_frame_it->second;
+    if (parent_frame_id >= frames.size()) {
+        return nullptr;
+    }
+
+    BufferFrame &parent_frame = frames[parent_frame_id];
+    if (!parent_frame.occupied || &parent_frame.page != parent_page) {
+        return nullptr;
+    }
+
+    const PageId parent_id = parent_frame.pg_id;
+    parent_frame.timestamp = ++access_counter;
 
     auto *parent_node = reinterpret_cast<BTreeNode*>(parent_page->data.data());
     if (parent_node->is_leaf || parent_node->key_count > MAX_KEYS || child_idx > parent_node->key_count) {
@@ -253,71 +289,77 @@ Page *BufferPool::fetchChildPage(PageId parent_id, size_t child_idx) {
         return nullptr;
     }
 
-    // swizzled reference: child is already resident
+    // swizzled reference (hit!): child is already resident
     if (ref.isSwizzled()) {
         Page *child_page = ref.toPage();
 
-        auto resident_it = resident_frames.find(child_page);
-        if (resident_it == resident_frames.end()) {
+        auto child_frame_it = resident_frames.find(child_page);
+        if (child_frame_it == resident_frames.end()) {
             return nullptr;
         }
 
-        size_t child_frame_id = resident_it->second;
-            
+        size_t child_frame_id = child_frame_it->second;
         if (child_frame_id >= frames.size()) {
             return nullptr;
         }
 
         BufferFrame &child_frame = frames[child_frame_id];
-
         if (!child_frame.occupied || &child_frame.page != child_page) {
             return nullptr;
         }
 
+        child_id = child_frame.pg_id;
         stats.swizzle_hits++;
         child_frame.timestamp = ++access_counter;
-
-        auto parent_it = page_table.find(parent_id);
-        if (parent_it != page_table.end()) {
-            frames[parent_it->second].timestamp = ++access_counter;
-        }
-
         return child_page;
     }
 
     // unswizzled reference: retrieve the persistent page id
-    PageId child_id = ref.toPageId();
+    child_id = ref.toPageId();
     if (!swizzling_enabled) {
         return fetchPage(child_id);
     }
 
     stats.swizzle_misses++;
-
-    Page* child_page = fetchPage(child_id);
+    Page *child_page = fetchPage(child_id);
     if (child_page == nullptr) {
+        child_id = 0;
         return nullptr;
     }
 
     // fetching the child may have evicted the parent
-    // reacquire the parent instead of using the old pointer
-    auto parent_it = page_table.find(parent_id);
-    if (parent_it != page_table.end()) {
-        BufferFrame &parent_frame = frames[parent_it->second];
+    // reacquire the parent
+    auto current_parent_it = page_table.find(parent_id);
+    if (current_parent_it != page_table.end()) {
+        BufferFrame &current_parent_frame = frames[current_parent_it->second];
 
-        auto *updated_parent = reinterpret_cast<BTreeNode*>(parent_frame.page.data.data());
-        if (!updated_parent->is_leaf && child_idx <= updated_parent->key_count) {
+        auto *current_parent = reinterpret_cast<BTreeNode*>(current_parent_frame.page.data.data());
+        if (!current_parent->is_leaf && current_parent->key_count <= MAX_KEYS &&
+            child_idx <= current_parent->key_count) {
 
-            TaggedPageRef &updated_ref = updated_parent->kids[child_idx];
+            TaggedPageRef &current_ref = current_parent->kids[child_idx];
 
             // only swizzle if the reference still identifies this child
-            if (!updated_ref.isSwizzled() && !updated_ref.isNull() && updated_ref.toPageId() == child_id) {
-                updated_ref = TaggedPageRef::fromPage(child_page);
-                parent_frame.dirty = true;
+            if (!current_ref.isSwizzled() && !current_ref.isNull() && current_ref.toPageId() == child_id) {
+                current_ref = TaggedPageRef::fromPage(child_page);
+                current_parent_frame.dirty = true;
             }
         }
     }
 
     return child_page;
+}
+
+// overload
+Page *BufferPool::fetchChildPage(PageId parent_id, size_t child_idx) {
+    // make sure parent is a resident
+    Page *parent_page = fetchPage(parent_id);
+    if (parent_page == nullptr) {
+        return nullptr;
+    }
+
+    PageId child_id = 0;
+    return fetchChildPage(parent_page, child_idx, child_id);
 }
 
 // clear all cached child ptrs to parent page

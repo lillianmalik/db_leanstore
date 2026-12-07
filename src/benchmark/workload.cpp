@@ -54,3 +54,32 @@ vector<int> generateWorkload(const WorkloadConfig &config) {
 
     return workload;
 }
+
+// produces uniformly selected keys (seed)
+vector<WorkloadOperation> generateMixedWorkload(size_t num_keys, size_t num_operations, double write_probability, uint32_t seed) {
+    if (num_keys == 0 || num_keys > static_cast<size_t>(numeric_limits<int>::max())) {
+        throw invalid_argument("Number of keys must be between 1 and INT_MAX");
+    }
+
+    if (write_probability < 0.0 || write_probability > 1.0) {
+        throw invalid_argument("Write probability must be between 0 and 1");
+    }
+
+    mt19937 generator(seed);
+
+    uniform_int_distribution<int> key_distribution(0, static_cast<int>(num_keys - 1));
+    bernoulli_distribution write_choice(write_probability);
+
+    vector<WorkloadOperation> workload;
+    workload.reserve(num_operations);
+
+    for (size_t i = 0; i < num_operations; i++) {
+        WorkloadOperation operation;
+        operation.key = key_distribution(generator);
+        operation.is_write = write_choice(generator);
+
+        workload.push_back(operation);
+    }
+
+    return workload;
+}

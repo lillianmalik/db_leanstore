@@ -10,6 +10,32 @@
 #include "leanstore.hpp"
 #include <cstring>
 
+// metadata helpers
+constexpr uint64_t TREE_MAGIC = 0x4250545245453031; // page 0
+
+struct treeMetaData {
+    uint64_t magic = 0;     // magic number
+    PageId root_page_id = 0;
+};
+
+bool saveTreeMetaData(BufferPool &pool, PageId root_page_id) {
+    Page *page = pool.fetchPage(0);
+
+    if (page == nullptr) {
+        return false;
+    }
+
+    treeMetaData metaData{};
+    metaData.magic = TREE_MAGIC;
+    metaData.root_page_id = root_page_id;
+
+    memcpy(page->data.data(), &metaData, sizeof(treeMetaData));
+
+    pool.markDirty(0);
+
+    return true;
+}
+
 BPlusTree::BPlusTree(BufferPool &pool, size_t max_keys) : pool(pool), root_page_id(0), max_keys(max_keys) {
 
 }
@@ -25,32 +51,67 @@ bool BPlusTree::insert(uint64_t key, uint64_t value) {
     */
 
     PageId current_page_id = root_page_id;
-    BTreeNode node{};
+    Page *current_page = pool.fetchPage(current_page_id);
+    if (current_page == nullptr) {
+        return false;
+    }
 
+    auto *current_node = reinterpret_cast<BTreeNode*>(current_page->data.data());
     vector<PathEntry> path;
 
-    while(true) {
-        if (!loadNode(current_page_id, node)) {
+    // traverse through resident Page* values
+    // PageIds are kept only for split propagation and buffer-pool metadata
+    while (!current_node->is_leaf) {
+        if (current_node->key_count > MAX_KEYS) {
             return false;
         }
 
-        if (node.is_leaf) {
-            break;
-        }
-
         size_t child_idx = 0;
-        while( child_idx < node.key_count && key >= node.keys[child_idx]) {
+        while (child_idx < current_node->key_count && key >= current_node->keys[child_idx]) {
             child_idx++;
         }
 
-        path.push_back({current_page_id, node, child_idx});
+        // keep a safe, unswizzled snapshot for split propogation
+        BTreeNode parent_copy = *current_node;
+        for (size_t i = 0; i <= parent_copy.key_count; i++) {
+            TaggedPageRef &child_ref = parent_copy.kids[i];
+            if (child_ref.isNull()) {
+                return false;
+            }
+            if (child_ref.isSwizzled()) {
+                PageId child_page_id = 0;
+                if (!pool.getPageId(child_ref.toPage(), child_page_id)) {
+                    return false;
+                }
+                child_ref = TaggedPageRef::fromPageId(child_page_id);
+            }
+        }
 
-        current_page_id = node.kids[child_idx];
+        // remember the parent for splits
+        path.push_back({current_page_id, parent_copy, child_idx});
+
+        PageId child_page_id = 0;
+        Page *child_page = pool.fetchChildPage(current_page, child_idx, child_page_id);
+        if (child_page == nullptr || child_page_id == 0) {
+            return false;
+        }
+
+        // the parent ptr may have been invalidated by child fetch/eviction
+        // here onward use returned child page
+        current_page = child_page;
+        current_page_id = child_page_id;
+        current_node = reinterpret_cast<BTreeNode*>(current_page->data.data());
+    }
+
+    if (current_node->key_count > max_keys || current_node->key_count > MAX_KEYS) {
+        return false;
     }
 
     // reached a leaf, and our parent is now properly mapped
-    PageId leaf_page_id = current_page_id;
-    BTreeNode &leaf = node;
+    // structural ops may allocate/fetch pages and evict the current
+    // frame, so use leaf copy from this point onward
+    BTreeNode leaf = *current_node;
+    const PageId leaf_page_id = current_page_id;
 
     size_t spot = 0;
     while (spot < leaf.key_count && leaf.keys[spot] < key) {
@@ -69,16 +130,15 @@ bool BPlusTree::insert(uint64_t key, uint64_t value) {
         if (leaf_page_id == root_page_id) {
             return splitRootLeaf(leaf, key, value);
         }
-        
+
         // non-root split:
         uint64_t separator = 0;
         PageId right_page_id = 0;
-
         if (!splitNonRootLeaf(leaf_page_id, leaf, key, value, separator, right_page_id)) {
             return false;
         }
-    
-        while(!path.empty()) {
+
+        while (!path.empty()) {
             // propogate the split upward through the path
             PathEntry parent_entry = path.back();
             path.pop_back();
@@ -90,24 +150,21 @@ bool BPlusTree::insert(uint64_t key, uint64_t value) {
                 for (size_t i = parent.key_count; i > parent_entry.child_idx; i--) {
                     parent.keys[i] = parent.keys[i - 1];
                 }
-
                 for (size_t i = parent.key_count + 1; i > parent_entry.child_idx + 1; i--) {
                     parent.kids[i] = parent.kids[i - 1];
                 }
 
                 // insert separator and new child
                 parent.keys[parent_entry.child_idx] = separator;
-                parent.kids[parent_entry.child_idx + 1] = right_page_id;
+                parent.kids[parent_entry.child_idx + 1] = TaggedPageRef::fromPageId(right_page_id);
                 parent.key_count++;
-
                 return saveNode(parent_entry.page_id, parent);
             }
 
-            // parent is full, split the inode
             uint64_t promoted_key = 0;
-            uint64_t new_right_page_id = 0;
-
-            if (!splitInternalNode(parent_entry.page_id, parent, separator, right_page_id, parent_entry.child_idx, promoted_key, new_right_page_id)){
+            PageId new_right_page_id = 0;
+            if (!splitInternalNode(parent_entry.page_id, parent, separator, right_page_id,
+                                   parent_entry.child_idx, promoted_key, new_right_page_id)) {
                 return false;
             }
 
@@ -121,10 +178,9 @@ bool BPlusTree::insert(uint64_t key, uint64_t value) {
         BTreeNode new_root{};
         new_root.is_leaf = false;
         new_root.key_count = 1;
-
         new_root.keys[0] = separator;
-        new_root.kids[0] = root_page_id;
-        new_root.kids[1] = right_page_id;
+        new_root.kids[0] = TaggedPageRef::fromPageId(root_page_id);
+        new_root.kids[1] = TaggedPageRef::fromPageId(right_page_id);
 
         PageId new_root_page_id;
         if (!pool.allocatePage(new_root_page_id)) {
@@ -136,7 +192,7 @@ bool BPlusTree::insert(uint64_t key, uint64_t value) {
         }
 
         root_page_id = new_root_page_id;
-        return true;
+        return saveTreeMetaData(pool, root_page_id);
     }
 
     // leaf has room! insert normally
@@ -158,33 +214,47 @@ bool BPlusTree::search(uint64_t key, uint64_t &value) {
 
     // start at the root and work our way down
     PageId current_page_id = root_page_id;
+    Page *current_page = pool.fetchPage(current_page_id);
 
-    BTreeNode node{};
+    if (current_page == nullptr) {
+        return false;
+    }
+
+    BTreeNode *current_node = reinterpret_cast<BTreeNode*>(current_page->data.data());
 
     // traverse until we reach a leaf
-    while (true) {
-        if(!loadNode(current_page_id, node)) {
+    while (!current_node->is_leaf) {
+        if (current_node->key_count > MAX_KEYS) {
             return false;
-        }
-
-        if (node.is_leaf) {
-            break;  // stop when we hit a leaf
         }
 
         // find the current node's child
         size_t child_idx = 0;
-        while ((child_idx < node.key_count) && (key >= node.keys[child_idx])) {
+        while (child_idx < current_node->key_count && key >= current_node->keys[child_idx]) {
             // note: a key equal to the separator -> right child
             child_idx++;
         }
 
-        current_page_id = node.kids[child_idx];
+        PageId child_page_id = 0;
+        Page *child_page = pool.fetchChildPage(current_page, child_idx, child_page_id);
+        if (child_page == nullptr || child_page_id == 0) {
+            return false;
+        }
+
+        // no loadNode()/fetchPage(PageId) here -> traversal follows ptr
+        current_page = child_page;
+        current_page_id = child_page_id;
+        current_node = reinterpret_cast<BTreeNode*>(current_page->data.data());
+    }
+
+    if (current_node->key_count > MAX_KEYS) {
+        return false;
     }
 
     // search leaf for key
-    for (size_t i = 0; i < node.key_count; i++) {
-        if (node.keys[i] == key) {
-            value = node.values[i];
+    for (size_t i = 0; i < current_node->key_count; i++) {
+        if (current_node->keys[i] == key) {
+            value = current_node->values[i];
             return true;
         }
     }
@@ -193,32 +263,103 @@ bool BPlusTree::search(uint64_t key, uint64_t &value) {
 }
 
 bool BPlusTree::loadNode(PageId id, BTreeNode &node) {
+    
     Page *page = pool.fetchPage(id);
-
     if (page == nullptr) {
         return false;
     }
 
     memcpy(&node, page->data.data(), sizeof(BTreeNode));
 
+    if (!node.is_leaf) {
+        // local copies must never retain resident ptrs
+        for (size_t i = 0; i <= node.key_count; i++) {
+            TaggedPageRef &ref = node.kids[i];
+
+            if (ref.isNull()) {
+                return false;
+            }
+            if (ref.isSwizzled()) {
+                PageId child_id = 0;
+
+                if (!pool.getPageId(ref.toPage(), child_id)) {
+                    return false;
+                }
+
+                ref = TaggedPageRef::fromPageId(child_id);
+            }
+        }
+    }
+
     return true;
 }
 
 bool BPlusTree::saveNode(PageId id, const BTreeNode &node) {
+    
     Page *page = pool.fetchPage(id);
-
     if (page == nullptr) {
         return false;
     }
 
-    memcpy(page->data.data(), &node, sizeof(BTreeNode));
+    BTreeNode disk_node = node;
+    if (disk_node.key_count > MAX_KEYS) {
+        return false;
+    }
 
+    // normalize child refs before copying
+    if (!disk_node.is_leaf) {
+        for (size_t i = 0; i <= disk_node.key_count; i++) {
+            TaggedPageRef &ref = disk_node.kids[i];
+            if (ref.isNull()) {
+                return false;
+            }
+
+            if (ref.isSwizzled()) {
+                PageId child_id = 0;
+                if (!pool.getPageId(ref.toPage(), child_id)) {
+                    return false;
+                }
+
+                ref = TaggedPageRef::fromPageId(child_id);
+            }
+        }
+    }
+
+    memcpy(page->data.data(), &disk_node, sizeof(BTreeNode));
     pool.markDirty(id);
 
     return true;
 }
 
 bool BPlusTree::initialize() {
+    // first check if database alr has tree metadata
+    Page *metadata_page = pool.fetchPage(0);
+
+    if (metadata_page == nullptr) {
+        return false;
+    }
+
+    treeMetaData metadata{};
+
+    memcpy(&metadata, metadata_page->data.data(), sizeof(treeMetaData));
+
+    if (metadata.magic == TREE_MAGIC) {
+        root_page_id = metadata.root_page_id;
+        if (root_page_id == 0) {
+            return false;
+        }
+
+        // verify saved root can be loaded
+        BTreeNode root{};
+        return loadNode(root_page_id, root);
+    }
+
+    if (metadata.magic != 0) {
+        return false;   // unexpected metadata shouldn't be overwritten
+        // should realistically only be 0 or TREE_MAGIC though
+    }
+
+    // new database
     PageId new_root;
 
     if (!pool.allocatePage(new_root)) {
@@ -231,7 +372,11 @@ bool BPlusTree::initialize() {
     root.is_leaf = true;
     root.key_count = 0;
 
-    return saveNode(root_page_id, root);
+    if(!saveNode(root_page_id, root)) {
+        return false;   // save node failed
+    }
+
+    return saveTreeMetaData(pool, root_page_id);
 }
 
 bool BPlusTree::splitRootLeaf(BTreeNode &node, uint64_t key, uint64_t value) {
@@ -298,8 +443,8 @@ bool BPlusTree::splitRootLeaf(BTreeNode &node, uint64_t key, uint64_t value) {
     new_root.keys[0] = right.keys[0];
 
     // point to new root of its kids
-    new_root.kids[0] = root_page_id;
-    new_root.kids[1] = right_page_id;
+    new_root.kids[0] = TaggedPageRef::fromPageId(root_page_id);
+    new_root.kids[1] = TaggedPageRef::fromPageId(right_page_id);
 
     PageId new_root_page_id;
 
@@ -320,8 +465,7 @@ bool BPlusTree::splitRootLeaf(BTreeNode &node, uint64_t key, uint64_t value) {
     }
 
     root_page_id = new_root_page_id;    // finalize changes
-
-    return true;
+    return saveTreeMetaData(pool, root_page_id);
 }
 
 bool BPlusTree::splitNonRootLeaf(PageId leaf_page_id, BTreeNode &leaf,
@@ -366,9 +510,6 @@ bool BPlusTree::splitNonRootLeaf(PageId leaf_page_id, BTreeNode &leaf,
         right_leaf.keys[i] = temp_keys[left_count + i];
         right_leaf.values[i] = temp_values[left_count + i];
     }
-
-    // // preserve leaf-chain
-    // right_leaf.next_leaf = leaf.next_leaf;
 
     if (!pool.allocatePage(right_page_id)) {
         return false;
@@ -424,12 +565,12 @@ bool BPlusTree::splitInternalNode(PageId node_page_id, BTreeNode &node,
 
     // new right child into temp array
     for (size_t i = 0; i <= child_idx; i++) {
-        temp_kids[i] = node.kids[i];
+        temp_kids[i] = node.kids[i].toPageId();
     }
     temp_kids[child_idx + 1] = new_child_id;
 
     for (size_t i = child_idx + 1; i <= node.key_count; i++) {
-        temp_kids[i + 1] = node.kids[i];
+        temp_kids[i + 1] = node.kids[i].toPageId();
     }
 
     // find separator key to send up to parent
@@ -450,7 +591,7 @@ bool BPlusTree::splitInternalNode(PageId node_page_id, BTreeNode &node,
     }
 
     for (size_t i = 0; i <= right_count; i++) {
-        right_node.kids[i] = temp_kids[middle + 1 + i];
+        right_node.kids[i] = TaggedPageRef::fromPageId(temp_kids[middle + 1 + i]);
     }
 
     if (!pool.allocatePage(right_page_id)) {
@@ -466,7 +607,7 @@ bool BPlusTree::splitInternalNode(PageId node_page_id, BTreeNode &node,
     }
 
     for (size_t i = 0; i <= left_count; i++) {
-        left_node.kids[i] = temp_kids[i];
+        left_node.kids[i] = TaggedPageRef::fromPageId(temp_kids[i]);
     }
 
     node = left_node;

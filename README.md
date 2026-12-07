@@ -1,4 +1,4 @@
-# LeanStore Implementation
+# Solo Implementation Project -- LeanStore
 
 **COP5725 – Databases | Fall 2026**  
 Lillian Malik
@@ -12,9 +12,6 @@ A simplified C++ implementation inspired by [LeanStore](https://db.in.tum.de/~le
 LeanStore/
 ├── bin/
 ├── data/
-├── docs/
-│   ├── architecture.md
-│   └── experiments.md
 ├── include/
 │   ├── benchmark/
 │   │   ├── metrics.hpp
@@ -23,23 +20,14 @@ LeanStore/
 ├── obj/
 ├── src/
 │   ├── benchmark/
+│   │   ├── benchmark.cpp
 │   │   ├── metrics.cpp
 │   │   └── workload.cpp
-│   ├── buffer/
-│   │   ├── evict_policy.cpp
-│   │   ├── page_ref.cpp
-│   │   └── pool.cpp
 │   ├── btree.cpp
 │   ├── main.cpp
+│   ├── pool.cpp
 │   └── store.cpp
-├── tests/
-│   ├── test_btree.cpp
-│   ├── test_buffer.cpp
-│   ├── test_evict.cpp
-│   ├── test_pages.cpp
-│   └── test_swizzle.cpp
 ├── .gitignore
-├── database.dat
 ├── Makefile
 └── README.md
 ```
@@ -54,10 +42,10 @@ Build the project:
 make
 ```
 
-Run the program:
+Run the performance tests:
 
 ```bash
-make run
+make benchmark
 ```
 
 Remove compiled files:

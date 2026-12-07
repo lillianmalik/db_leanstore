@@ -24,6 +24,18 @@ PageStore::PageStore(const string &filename) {
 
         file.open(filename, ios::in | ios::out | ios::binary);
     }
+
+    // initialize page 0 if it's a brand new database
+    file.clear();
+    file.seekg(0, ios::end);
+
+    if (file.tellg() == 0) {
+        Page metadata_page{};
+
+        if (!writePage(0, metadata_page.data.data())) {
+            cout << "Failed to initialize metadata page :(" << endl;
+        }
+    }
 }
 
 // destructor
